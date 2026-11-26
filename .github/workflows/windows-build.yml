@@ -1,0 +1,122 @@
+name: Game Control Center Windows Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout vcpkg (full history for baseline)
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          path: vcpkg
+          fetch-depth: 0
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          "VCPKG_ROOT=$env:GITHUB_WORKSPACE\vcpkg" | Out-File $env:GITHUB_ENV -Append
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:GITHUB_WORKSPACE\vcpkg\binarycache" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Cache vcpkg compiled packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg/binarycache
+          key: vcpkg-binary-${{ runner.os }}-${{ hashFiles('GameControlCenter_v0.3_Source/GameControlCenter/vcpkg.json') }}
+          restore-keys: |
+            vcpkg-binary-${{ runner.os }}-
+
+      - name: Verify source and manifest
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:GITHUB_WORKSPACE "GameControlCenter_v0.3_Source\GameControlCenter"
+          if (-not (Test-Path (Join-Path $project "CMakeLists.txt"))) { throw "CMakeLists.txt missing: $project" }
+          if (-not (Test-Path (Join-Path $project "vcpkg.json"))) { throw "vcpkg.json missing: $project" }
+          Write-Host "Project root: $project"
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:GITHUB_WORKSPACE "GameControlCenter_v0.3_Source\GameControlCenter"
+          cmake -S $project -B build -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_MODE=ON `
+            -DVCPKG_MANIFEST_INSTALL=ON `
+            "-DVCPKG_INSTALLED_DIR=$env:GITHUB_WORKSPACE/build/vcpkg_installed"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure / vcpkg install failed" }
+
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target GameControlCenter --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "C++ build failed" }
+          if (-not (Test-Path "build/Release/GameControlCenter.exe")) { throw "EXE was not produced" }
+
+      - name: Deploy Qt runtime and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installed = Join-Path $env:GITHUB_WORKSPACE "build/vcpkg_installed/x64-windows"
+          $package = Join-Path $env:GITHUB_WORKSPACE "GameControlCenter-portable"
+          $exe = Join-Path $package "GameControlCenter.exe"
+
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item "build/Release/GameControlCenter.exe" $exe -Force
+
+          # vcpkg's current Qt port exposes the deployment tool as the
+          # qtbase feature "windeployqt" under tools/Qt6/bin.
+          $deploy = Get-ChildItem (Join-Path $installed "tools") -Filter "windeployqt.exe" -Recurse -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+          if (-not $deploy) {
+            throw "windeployqt.exe missing. Check qtbase feature 'windeployqt' in vcpkg.json."
+          }
+
+          # Make Qt's release DLLs and its tool directory discoverable.
+          $env:PATH = "$(Join-Path $installed 'bin');$(Join-Path $installed 'tools/Qt6/bin');$env:PATH"
+          & $deploy.FullName --release --compiler-runtime $exe
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
+
+          # Qt deployment handles Qt modules/plugins. vcpkg runtime libraries
+          # (e.g. double-conversion, libz, md4c) are not always copied by it,
+          # so copy the release runtime DLLs from the manifest installation.
+          $runtimeBin = Join-Path $installed "bin"
+          if (-not (Test-Path $runtimeBin)) { throw "vcpkg runtime bin directory missing: $runtimeBin" }
+          Get-ChildItem $runtimeBin -Filter "*.dll" -File | ForEach-Object {
+            Copy-Item $_.FullName $package -Force
+          }
+
+          # Fail CI instead of publishing an EXE that immediately reports a
+          # missing runtime DLL to the user.
+          $requiredDlls = @("double-conversion.dll", "libz.dll", "md4c.dll")
+          foreach ($dll in $requiredDlls) {
+            if (-not (Test-Path (Join-Path $package $dll))) {
+              throw "Required runtime DLL was not packaged: $dll"
+            }
+          }
+
+          if (-not (Test-Path (Join-Path $package "platforms/qwindows.dll"))) {
+            throw "Qt platform plugin platforms/qwindows.dll missing after deployment"
+          }
+
+          Copy-Item "GameControlCenter_v0.3_Source/GameControlCenter/README.md" (Join-Path $package "README.txt") -Force
+          Compress-Archive -Path "$package/*" -DestinationPath "$env:GITHUB_WORKSPACE/GameControlCenter-v0.3-Windows-x64.zip" -Force
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameControlCenter-v0.3-Windows-x64
+          path: GameControlCenter-v0.3-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
